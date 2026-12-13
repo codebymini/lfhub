@@ -119,11 +119,19 @@ public sealed partial class HubEngine
         if (AlarmExport(device) is not { } export) return;
         _lastAlarmCheck[device.Id] = now;
 
+        // Read after the device: a joint snooze moves the alarm revision of each of the patient's
+        // devices, so a check that read the device before it does not save its outcome.
+        var joint = export.Alarms.Any(a => a.Joint)
+            ? await JointSnoozesAsync(device.PatientId, now)
+            : new Dictionary<AlarmType, JointSnooze>();
         var config = export.Config.Clone();
         var alarms = export.Alarms.Select(a =>
         {
             var copy = a.Clone();
             if (device.HubDisabledAlarms.Contains(copy.Id)) copy.IsEnabled = false;
+            // A joint alarm snoozed for everyone is snoozed here too, until the later of the two snoozes.
+            if (copy.Joint && joint.TryGetValue(copy.Type, out var shared) && !(copy.SnoozedUntil >= shared.Until))
+                copy.SnoozedUntil = shared.Until;
             if (_handledAt.TryGetValue((device.Id, copy.Id), out var handled))
             {
                 var graceEnd = handled + HandledGrace;
@@ -231,6 +239,16 @@ public sealed partial class HubEngine
 
         if (evaluation is not null && evaluation.Fire is null && settings.PersistentNotification)
             await LatestBgAsync(device, state, settings, now, ct);
+    }
+
+    /// <summary>The patient's joint snoozes that have not ended, by alarm type; one of a type this hub does not know is left out.</summary>
+    internal async Task<Dictionary<AlarmType, JointSnooze>> JointSnoozesAsync(Guid patientId, DateTime now)
+    {
+        var byType = new Dictionary<AlarmType, JointSnooze>();
+        foreach (var snooze in await _store.JointSnoozesAsync(patientId, now))
+            if (AlarmTypeExtensions.FromRawValue(snooze.AlarmType) is { } type)
+                byType[type] = snooze;
+        return byType;
     }
 
     /// <summary>
